@@ -1,96 +1,197 @@
-import glob
 import os
 import random
+import xml.etree.ElementTree as ET
 
 import torch
 import torchvision
+from torch.utils.data import Dataset
 from PIL import Image
 from tqdm import tqdm
-from torch.utils.data.dataset import Dataset
-import xml.etree.ElementTree as ET
 
 
-def load_images_and_anns(im_dir, ann_dir, label2idx):
-    r"""
-    Method to get the xml files and for each file
-    get all the objects and their ground truth detection
-    information for the dataset
-    :param im_dir: Path of the images
-    :param ann_dir: Path of annotation xmlfiles
-    :param label2idx: Class Name to index mapping for dataset
-    :return:
-    """
-    im_infos = []
-    for ann_file in tqdm(glob.glob(os.path.join(ann_dir, '*.xml'))):
-        im_info = {}
-        im_info['img_id'] = os.path.basename(ann_file).split('.xml')[0]
-        im_info['filename'] = os.path.join(im_dir, '{}.jpg'.format(im_info['img_id']))
-        ann_info = ET.parse(ann_file)
-        root = ann_info.getroot()
-        size = root.find('size')
-        width = int(size.find('width').text)
-        height = int(size.find('height').text)
-        im_info['width'] = width
-        im_info['height'] = height
+# =====================================================
+# LOAD ANNOTATIONS (LLVIP split aware)
+# =====================================================
+
+def load_images_and_anns(ann_dir, rgb_dir, label2idx):
+
+    infos = []
+
+    valid_ids = set(
+        f.replace(".jpg", "")
+        for f in os.listdir(rgb_dir)
+        if f.endswith(".jpg")
+    )
+
+    print(f"Found {len(valid_ids)} images in {rgb_dir}")
+
+    for img_id in tqdm(valid_ids):
+
+        ann_file = os.path.join(ann_dir, img_id + ".xml")
+        if not os.path.exists(ann_file):
+            continue
+
+        tree = ET.parse(ann_file)
+        root = tree.getroot()
+
         detections = []
-        
-        for obj in ann_info.findall('object'):
-            det = {}
-            label = label2idx[obj.find('name').text]
-            bbox_info = obj.find('bndbox')
-            bbox = [
-                int(float(bbox_info.find('xmin').text))-1,
-                int(float(bbox_info.find('ymin').text))-1,
-                int(float(bbox_info.find('xmax').text))-1,
-                int(float(bbox_info.find('ymax').text))-1
-            ]
-            det['label'] = label
-            det['bbox'] = bbox
-            detections.append(det)
-        im_info['detections'] = detections
-        im_infos.append(im_info)
-    print('Total {} images found'.format(len(im_infos)))
-    return im_infos
+
+        for obj in root.findall("object"):
+
+            name = obj.find("name").text
+            if name != "person":
+                continue
+
+            bbox = obj.find("bndbox")
+
+            x1 = int(float(bbox.find("xmin").text))
+            y1 = int(float(bbox.find("ymin").text))
+            x2 = int(float(bbox.find("xmax").text))
+            y2 = int(float(bbox.find("ymax").text))
+
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            detections.append({
+                "bbox": [x1, y1, x2, y2],
+                "label": label2idx["person"]
+            })
+
+        if len(detections) == 0:
+            continue
+
+        infos.append({
+            "img_id": img_id,
+            "detections": detections
+        })
+
+    print(f"Loaded {len(infos)} valid samples")
+    return infos
 
 
-class VOCDataset(Dataset):
-    def __init__(self, split, im_dir, ann_dir):
+# =====================================================
+# DATASET
+# =====================================================
+
+class MultimodalVOCDataset(Dataset):
+
+    def __init__(self, split, rgb_dir, ir_dir, ann_dir):
+
         self.split = split
-        self.im_dir = im_dir
+        self.rgb_dir = rgb_dir
+        self.ir_dir = ir_dir
         self.ann_dir = ann_dir
-        classes = [
-            'person', 'bird', 'cat', 'cow', 'dog', 'horse', 'sheep',
-            'aeroplane', 'bicycle', 'boat', 'bus', 'car', 'motorbike', 'train',
-            'bottle', 'chair', 'diningtable', 'pottedplant', 'sofa', 'tvmonitor'
-        ]
-        classes = sorted(classes)
-        classes = ['background'] + classes
-        self.label2idx = {classes[idx]: idx for idx in range(len(classes))}
-        self.idx2label = {idx: classes[idx] for idx in range(len(classes))}
-        print(self.idx2label)
-        self.images_info = load_images_and_anns(im_dir, ann_dir, self.label2idx)
-    
+
+        self.classes = ["background", "person"]
+        self.label2idx = {c: i for i, c in enumerate(self.classes)}
+        self.idx2label = {i: c for i, c in enumerate(self.classes)}
+
+        self.infos = load_images_and_anns(
+            ann_dir,
+            rgb_dir,
+            self.label2idx
+        )
+
+        # paper resolution
+        self.new_h = 512
+        self.new_w = 640
+
+        self.resize = torchvision.transforms.Resize((self.new_h, self.new_w))
+        self.to_tensor = torchvision.transforms.ToTensor()
+
+        self.rgb_norm = torchvision.transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225]
+        )
+
+        self.ir_norm = torchvision.transforms.Normalize(
+            mean=[0.5, 0.5, 0.5],
+            std=[0.5, 0.5, 0.5]
+        )
+
     def __len__(self):
-        return len(self.images_info)
-    
-    def __getitem__(self, index):
-        im_info = self.images_info[index]
-        im = Image.open(im_info['filename'])
-        to_flip = False
-        if self.split == 'train' and random.random() < 0.5:
-            to_flip = True
-            im = im.transpose(Image.FLIP_LEFT_RIGHT)
-        im_tensor = torchvision.transforms.ToTensor()(im)
-        targets = {}
-        targets['bboxes'] = torch.as_tensor([detection['bbox'] for detection in im_info['detections']])
-        targets['labels'] = torch.as_tensor([detection['label'] for detection in im_info['detections']])
-        if to_flip:
-            for idx, box in enumerate(targets['bboxes']):
-                x1, y1, x2, y2 = box
-                w = x2-x1
-                im_w = im_tensor.shape[-1]
-                x1 = im_w - x1 - w
-                x2 = x1 + w
-                targets['bboxes'][idx] = torch.as_tensor([x1, y1, x2, y2])
-        return im_tensor, targets, im_info['filename']
-        
+        return len(self.infos)
+
+
+    # =====================================================
+    # HORIZONTAL FLIP
+    # =====================================================
+
+    def random_flip(self, rgb, ir, boxes):
+
+        if self.split != "train":
+            return rgb, ir, boxes
+
+        if random.random() < 0.5:
+
+            rgb = rgb.transpose(Image.FLIP_LEFT_RIGHT)
+            ir = ir.transpose(Image.FLIP_LEFT_RIGHT)
+
+            new_boxes = []
+
+            for x1, y1, x2, y2 in boxes:
+
+                nx1 = self.new_w - x2
+                nx2 = self.new_w - x1
+
+                if nx2 > nx1 and y2 > y1:
+                    new_boxes.append([nx1, y1, nx2, y2])
+
+            boxes = new_boxes
+
+        return rgb, ir, boxes
+
+
+    # =====================================================
+    # MAIN LOADER
+    # =====================================================
+
+    def __getitem__(self, idx):
+
+        info = self.infos[idx]
+        img_id = info["img_id"]
+
+        rgb_path = os.path.join(self.rgb_dir, img_id + ".jpg")
+        ir_path = os.path.join(self.ir_dir, img_id + ".jpg")
+
+        rgb = Image.open(rgb_path).convert("RGB")
+        ir = Image.open(ir_path).convert("RGB")
+
+        # ORIGINAL SIZE
+        ow, oh = rgb.size
+
+        # resize
+        rgb = self.resize(rgb)
+        ir = self.resize(ir)
+
+        # SCALE BOXES
+        sx = self.new_w / ow
+        sy = self.new_h / oh
+
+        boxes = []
+        for d in info["detections"]:
+
+            x1, y1, x2, y2 = d["bbox"]
+
+            x1 *= sx
+            x2 *= sx
+            y1 *= sy
+            y2 *= sy
+
+            if x2 > x1 and y2 > y1:
+                boxes.append([x1, y1, x2, y2])
+
+        rgb, ir, boxes = self.random_flip(rgb, ir, boxes)
+
+        boxes = torch.tensor(boxes, dtype=torch.float32)
+        labels = torch.ones((len(boxes),), dtype=torch.int64)
+
+        rgb = self.rgb_norm(self.to_tensor(rgb))
+        ir = self.ir_norm(self.to_tensor(ir))
+
+        target = {
+            "boxes": boxes,
+            "labels": labels
+        }
+
+        return rgb, ir, target, img_id
